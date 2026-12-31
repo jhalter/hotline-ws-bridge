@@ -4,10 +4,9 @@ A small Cloudflare Worker that bridges browser **WebSockets** to **Hotline TCP**
 Hotline client running in a web page (for example a classic Mac emulator) can reach real
 Hotline servers and trackers.
 
-Browsers can't open raw TCP sockets. Hotline speaks TCP: servers on **5500** (session) and
-**5501** (file transfers), trackers on **5498**. This Worker terminates a WebSocket from the
-browser and opens the matching TCP connection from Cloudflare's edge, relaying bytes in both
-directions. It is a transparent pipe — it does not understand or parse the Hotline protocol.
+Browsers can't open raw TCP sockets. This Worker relays authorized Hotline sessions and
+file transfers from Cloudflare's edge. It also queries one trusted Tracker on port **5498**
+and serves the resulting directory to the original client.
 
 ## How it works
 
@@ -20,12 +19,12 @@ directions. It is a transparent pipe — it does not understand or parse the Hot
  └────────────┘                  └──────────────────┘              └────────────────────────┘
 ```
 
-- **One WebSocket == one TCP connection.** Hotline opens two connections (a session on 5500
-  and, when transferring files, a second on 5501), so the client opens a second WebSocket for
-  the transfer. Querying a tracker is a third connection on 5498.
-- Whatever the client sends over the WebSocket is written to the TCP socket, and everything
-  the server sends back is delivered as WebSocket messages. Binary frames arrive as
-  `ArrayBuffer` or `Blob` depending on the client; both are handled.
+- Each session or file transfer gets its own WebSocket and TCP socket. The standard ports
+  are 5500 and 5501. The bridge relays bytes transparently in both directions, leaving
+  uploads, downloads, previews, folders and banners subject to server permissions.
+- A Tracker WebSocket returns one validated directory and closes. The Worker sends the
+  six-byte `HTRK` v1 request upstream itself. This also works with Infinite Mac's login
+  rewriter, which can buffer a guest request shorter than 12 bytes.
 
 ## Using it from a browser
 
@@ -51,20 +50,18 @@ Query parameters:
 
 | Param  | Meaning                                        | Default                               |
 | ------ | ---------------------------------------------- | ------------------------------------- |
-| `host` | Destination hostname or IP.                    | the `DEFAULT_HOST` var, if configured |
-| `port` | `5498` (tracker), `5500` (session), or `5501`. | `5500`                                |
+| `host` | Configured host, Tracker alias or listed IPv4 address | `DEFAULT_HOST` |
+| `port` | Decimal session, transfer or Tracker port | `5500` |
 
-A missing `host` (with no `DEFAULT_HOST` var set) is rejected with `400`; any other value of
-`port` is rejected with `403`. A plain (non-WebSocket) `GET` to the Worker
-returns a short usage line, which is handy for a quick reachability check.
+An unauthorized destination gets HTTP 403. A failed directory lookup gets HTTP 503.
+A plain HTTP GET returns a short usage line.
 
-Querying a tracker looks the same, on port `5498` — send the `HTRK` handshake
-(`0x48 0x54 0x52 0x4b 0x00 0x01`) and read back the server list:
+To browse, open a WebSocket to the configured Tracker or its alias on port 5498 and
+read the binary `HTRK` response:
 
 ```js
 const ws = new WebSocket("wss://your-bridge.example.com/connect?host=hltracker.com&port=5498");
 ws.binaryType = "arraybuffer";
-ws.onopen = () => ws.send(new Uint8Array([0x48, 0x54, 0x52, 0x4b, 0x00, 0x01]));
 ws.onmessage = (event) => { /* server list bytes */ };
 ```
 
@@ -99,7 +96,7 @@ The pieces you supply on the page:
    the guest auto-configures with no manual TCP/IP setup.
 
 3. **Route Hotline connections to this bridge.** For each guest TCP connection to a Hotline
-   port (5498/5500/5501), open a WebSocket to the bridge (`?host=…&port=…`) and splice the two
+   port, open a WebSocket to the bridge (`?host=…&port=…`) and splice the two
    together: bytes the guest sends go out over the WebSocket, and messages from the WebSocket
    get written back into the guest connection.
 
@@ -137,34 +134,28 @@ reusable beyond Hotline; only the provider and the URL parameter are Hotline-spe
 
 ## Security model
 
-This is not a general-purpose TCP proxy, and it's worth understanding what it will and won't
-do before you expose it.
-
-- **Ports are restricted** to the Hotline set `{5498, 5500, 5501}`. Any other port gets a
-  `403`.
+- The configured home server is always available on 5500 and 5501.
+- The Tracker and alias on 5498 only serve the directory. Guest bytes never reach the Tracker.
+- Other connections require an exact public IPv4 address and base port (1024–65535)
+  advertised by the Tracker, or the same address and the next port up to 65535.
+  The bridge ignores advertised TLS ports. Only use a Tracker whose registrations
+  and adjacent transfer ports you trust. The bridge does not inspect relay traffic.
 - **`cloudflare:sockets` refuses** connections to Cloudflare's own IPs, to private and
   loopback ranges, and to port 25. Connections that fail those checks simply error and close.
 - **Per-connection caps** bound the resource use of any single accepted connection:
   - it is closed after **30 minutes** (`MAX_CONNECTION_MS`), and
-  - aborted once **50 MB** total has been relayed (`MAX_BYTES`).
+  - aborted once **50 MiB** total has been relayed (`MAX_BYTES`).
 - **Connection-rate limiting per IP** is *not* built into the Worker — add it at the edge with
   a WAF rate-limiting rule (see below). It belongs there, not in the Worker: the Workers
   rate-limit binding uses best-effort, per-isolate counters, and each long-lived WebSocket
   upgrade lands on a fresh isolate, so the count never converges for a socket proxy.
 
-**Open-relay caveat.** By default the bridge relays to *any* host on the allowed ports.
-That's deliberate — it lets a client browse the wider Hotline community via trackers — but it
-means visitors reach third-party servers from Cloudflare's shared egress IPs, and anyone who
-finds the endpoint can use it the same way. To limit the bridge to your own server(s), set
-the **`ALLOWED_HOSTS`** wrangler var to a comma-separated list of hostnames:
-
-```jsonc
-"vars": { "ALLOWED_HOSTS": "hotline.example.org,tracker.example.org" }
-```
-
-Any `host` not on the list is rejected with `403` (matching is case-insensitive). Note that
-this also blocks tracker-listed servers, which arrive as raw IPs — a locked-down bridge serves
-exactly the hosts you name. Leave the var unset for the open-relay behavior.
+The Worker fetches listings on demand with a five-second timeout, validates batch sizes,
+counts and strings, and removes disallowed endpoints. The same binary listing feeds the
+browser and authorization checks. Cloudflare's Cache API stores it for two minutes per
+location and Tracker. A malformed or incomplete listing, more than 4,096 records, or a
+Tracker outage on a cache miss blocks new community connections. Expired entries are
+never used. Existing sessions continue within their normal limits.
 
 ## Setup
 
@@ -186,15 +177,11 @@ Edit `wrangler.jsonc`:
   - **Your own domain:** replace `workers_dev` with a `routes` entry like
     `{ "pattern": "your-domain.com/hotline-bridge*", "zone_name": "your-domain.com" }`, and make
     sure a **proxied** DNS record exists for that hostname (a route needs one).
-- Optionally set **`vars.DEFAULT_HOST`** — the server used when a client omits `?host=`
-  (without it, `host` is required).
-- Optionally set **`vars.ALLOWED_HOSTS`** — a comma-separated hostname allowlist that closes
-  the open relay (see the security model section). Unset, any host is reachable on the
-  allowed ports.
-
-Optionally, in `src/index.js`:
-
-- **`ALLOWED_PORTS`** — the ports the bridge will connect to.
+- Set **`vars.DEFAULT_HOST`** to your home server's hostname.
+- Set **`vars.TRACKER_HOST`** to the trusted Tracker. To lock down the bridge immediately
+  on redeployment, set it to an empty string or remove it. This also disables the alias
+  and cached community entries.
+- Optionally set **`vars.TRACKER_ALIAS`** to a legacy Tracker bookmark such as `hltracker.com`.
 
 ### Deploy
 
@@ -206,7 +193,7 @@ Verify it's live by opening the endpoint in a browser (a plain `GET` returns the
 then point a WebSocket client at `/connect?host=…&port=5500` — or run the example client:
 
 ```sh
-node examples/bridge-test.mjs wss://<your-worker>/connect <your-hotline-server>
+node examples/bridge-check.mjs wss://<your-worker>/connect <your-hotline-server>
 ```
 
 ### Add rate limiting (recommended before exposing it)
@@ -249,9 +236,8 @@ resource "cloudflare_ruleset" "hotline_bridge_ratelimit" {
 
 | Constant             | Purpose                                          | Default                       |
 | -------------------- | ------------------------------------------------ | ----------------------------- |
-| `ALLOWED_PORTS`      | Ports the bridge will connect to.                | `{5498, 5500, 5501}`          |
 | `MAX_CONNECTION_MS`  | Max lifetime of a single connection.             | `1800000` (30 min)            |
-| `MAX_BYTES`          | Max total bytes relayed per connection.          | `52428800` (50 MB)            |
+| `MAX_BYTES`          | Max total bytes relayed per connection.          | `52428800` (50 MiB)            |
 
 `wrangler.jsonc`:
 
@@ -260,8 +246,9 @@ resource "cloudflare_ruleset" "hotline_bridge_ratelimit" {
 | `name`               | Worker name.                                                             |
 | `workers_dev`        | A free `*.workers.dev` URL (the default).                                |
 | `routes`             | Alternative: a route on your own zone; needs a proxied DNS record.       |
-| `vars.DEFAULT_HOST`  | Optional destination when `?host=` is omitted (otherwise `host` is required). |
-| `vars.ALLOWED_HOSTS` | Optional comma-separated hostname allowlist; unset = relay to any host. |
+| `vars.DEFAULT_HOST` | Home server and default destination when `host` is omitted. |
+| `vars.TRACKER_HOST` | Trusted Tracker. Empty or absent disables community access. |
+| `vars.TRACKER_ALIAS` | Optional alternate name for Tracker browsing. |
 | `account_id`         | Optional; inferred from your Wrangler login when omitted.                |
 | `compatibility_date` | Must be recent enough for `cloudflare:sockets` (any 2023+ date is fine). |
 
@@ -274,6 +261,8 @@ Fits the **Cloudflare Workers free plan**. Each bridged connection is one WebSoc
 100,000 requests/day. `cloudflare:sockets` and a single WAF rate-limiting rule are both free.
 
 ## Local development
+
+Run `node --test` with Node 24 or later for offline protocol, policy and relay tests.
 
 `cloudflare:sockets` opens real outbound connections, so use remote dev:
 

@@ -9,11 +9,11 @@
 	"workers_dev": true,
 	"observability": {
 		"enabled": true
+	},
+	"vars": {
+		"DEFAULT_HOST": "hotline.morphing.cloud",
+		// Leave empty to restrict the bridge to DEFAULT_HOST.
+		"TRACKER_HOST": "tracker.preterhuman.net",
+		"TRACKER_ALIAS": "hltracker.com"
 	}
-	// Optional vars:
-	//   DEFAULT_HOST  — server used when a client omits ?host= (otherwise the
-	//                   bridge requires an explicit host).
-	//   ALLOWED_HOSTS — comma-separated hostname allowlist; setting it closes
-	//                   the open relay to just those hosts.
-	// "vars": { "DEFAULT_HOST": "hotline.example.org", "ALLOWED_HOSTS": "hotline.example.org" }
 }

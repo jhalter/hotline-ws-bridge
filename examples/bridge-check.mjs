@@ -2,13 +2,13 @@
 // Hotline server. Performs the TRTP handshake and a guest login, then checks
 // that a non-Hotline port is refused.
 //
-// Usage: node bridge-test.mjs <bridge-url> <hotline-host>
-//   e.g. node bridge-test.mjs wss://hotline-ws-bridge.example.workers.dev/connect hotline.example.org
-// Or via env: BRIDGE_URL=... HOTLINE_HOST=... node bridge-test.mjs
+// Usage: node bridge-check.mjs <bridge-url> <hotline-host>
+//   e.g. node bridge-check.mjs wss://hotline-ws-bridge.example.workers.dev/connect hotline.example.org
+// Or via env: BRIDGE_URL=... HOTLINE_HOST=... node bridge-check.mjs
 const URL_BASE = process.argv[2] ?? process.env.BRIDGE_URL;
 const HOST = process.argv[3] ?? process.env.HOTLINE_HOST;
 if (!URL_BASE || !HOST) {
-  console.error("usage: node bridge-test.mjs <bridge-url> <hotline-host>");
+  console.error("usage: node bridge-check.mjs <bridge-url> <hotline-host>");
   process.exit(2);
 }
 
@@ -141,7 +141,7 @@ await xfer.open;
 check("transfer-port websocket opened", true);
 xfer.ws.close();
 
-// Any host is allowed, but only on Hotline ports — a non-Hotline port is refused.
+// An unrelated destination on a privileged port must be refused.
 const bad = new WSConn(`${URL_BASE}?host=example.com&port=22`);
 const refused = await bad.open.then(() => false).catch(() => true);
 check("non-Hotline port refused", refused);
